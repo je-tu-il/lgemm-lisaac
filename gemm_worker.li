@@ -1,0 +1,115 @@
+Header
+  - name := Gemm_worker
+/*
+  Active object worker for parallel AVX2+FMA matrix multiplication (-cop).
+  Uses cache-blocked micro-kernel (4x16 YMM registers) for peak GFLOPS.
+*/
+  - include := `
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+#include <stddef.h>
+
+static void lgemm_slice(int r0, int r1, int N, const float *A, const float *B, float *C) {
+#ifdef __AVX2__
+  const int BK = 64;
+  const int BN = 64;
+  float Bp[64 * 64] __attribute__((aligned(32)));
+  for (int jb = 0; jb < N; jb += BN) {
+    int j_end = (jb + BN <= N) ? (jb + BN) : N;
+    int j_len = j_end - jb;
+    for (int kb = 0; kb < N; kb += BK) {
+      int k_end = (kb + BK <= N) ? (kb + BK) : N;
+      int k_len = k_end - kb;
+      // Pack B[kb:k_end, jb:j_end] into L1-resident Bp
+      for (int k = 0; k < k_len; k++) {
+        memcpy(&Bp[k * BN], &B[(kb + k) * N + jb], (size_t)j_len * sizeof(float));
+      }
+      if (j_len == BN) {
+        int i = r0;
+        float Ap[6 * 64] __attribute__((aligned(32)));
+        for (; i + 5 < r1; i += 6) {
+          for (int k = 0; k < k_len; k++) {
+            Ap[k*6 + 0] = A[(i+0)*N + kb + k];
+            Ap[k*6 + 1] = A[(i+1)*N + kb + k];
+            Ap[k*6 + 2] = A[(i+2)*N + kb + k];
+            Ap[k*6 + 3] = A[(i+3)*N + kb + k];
+            Ap[k*6 + 4] = A[(i+4)*N + kb + k];
+            Ap[k*6 + 5] = A[(i+5)*N + kb + k];
+          }
+          for (int j = 0; j < BN; j += 16) {
+            __m256 c00 = _mm256_loadu_ps(&C[(i+0)*N + jb + j]);
+            __m256 c01 = _mm256_loadu_ps(&C[(i+0)*N + jb + j + 8]);
+            __m256 c10 = _mm256_loadu_ps(&C[(i+1)*N + jb + j]);
+            __m256 c11 = _mm256_loadu_ps(&C[(i+1)*N + jb + j + 8]);
+            __m256 c20 = _mm256_loadu_ps(&C[(i+2)*N + jb + j]);
+            __m256 c21 = _mm256_loadu_ps(&C[(i+2)*N + jb + j + 8]);
+            __m256 c30 = _mm256_loadu_ps(&C[(i+3)*N + jb + j]);
+            __m256 c31 = _mm256_loadu_ps(&C[(i+3)*N + jb + j + 8]);
+            __m256 c40 = _mm256_loadu_ps(&C[(i+4)*N + jb + j]);
+            __m256 c41 = _mm256_loadu_ps(&C[(i+4)*N + jb + j + 8]);
+            __m256 c50 = _mm256_loadu_ps(&C[(i+5)*N + jb + j]);
+            __m256 c51 = _mm256_loadu_ps(&C[(i+5)*N + jb + j + 8]);
+            const float *bp = &Bp[j];
+            const float *ap = Ap;
+            for (int k = 0; k < k_len; k++, bp += BN, ap += 6) {
+              __m256 b0 = _mm256_load_ps(bp);
+              __m256 b1 = _mm256_load_ps(bp + 8);
+              __m256 a0 = _mm256_set1_ps(ap[0]); __m256 a1 = _mm256_set1_ps(ap[1]);
+              c00 = _mm256_fmadd_ps(a0, b0, c00); c01 = _mm256_fmadd_ps(a0, b1, c01);
+              c10 = _mm256_fmadd_ps(a1, b0, c10); c11 = _mm256_fmadd_ps(a1, b1, c11);
+              a0 = _mm256_set1_ps(ap[2]); a1 = _mm256_set1_ps(ap[3]);
+              c20 = _mm256_fmadd_ps(a0, b0, c20); c21 = _mm256_fmadd_ps(a0, b1, c21);
+              c30 = _mm256_fmadd_ps(a1, b0, c30); c31 = _mm256_fmadd_ps(a1, b1, c31);
+              a0 = _mm256_set1_ps(ap[4]); a1 = _mm256_set1_ps(ap[5]);
+              c40 = _mm256_fmadd_ps(a0, b0, c40); c41 = _mm256_fmadd_ps(a0, b1, c41);
+              c50 = _mm256_fmadd_ps(a1, b0, c50); c51 = _mm256_fmadd_ps(a1, b1, c51);
+            }
+            _mm256_storeu_ps(&C[(i+0)*N + jb + j], c00); _mm256_storeu_ps(&C[(i+0)*N + jb + j + 8], c01);
+            _mm256_storeu_ps(&C[(i+1)*N + jb + j], c10); _mm256_storeu_ps(&C[(i+1)*N + jb + j + 8], c11);
+            _mm256_storeu_ps(&C[(i+2)*N + jb + j], c20); _mm256_storeu_ps(&C[(i+2)*N + jb + j + 8], c21);
+            _mm256_storeu_ps(&C[(i+3)*N + jb + j], c30); _mm256_storeu_ps(&C[(i+3)*N + jb + j + 8], c31);
+            _mm256_storeu_ps(&C[(i+4)*N + jb + j], c40); _mm256_storeu_ps(&C[(i+4)*N + jb + j + 8], c41);
+            _mm256_storeu_ps(&C[(i+5)*N + jb + j], c50); _mm256_storeu_ps(&C[(i+5)*N + jb + j + 8], c51);
+          }
+        }
+        for (; i < r1; i++) {
+          for (int k = 0; k < k_len; k++) {
+            float a = A[i*N + kb + k];
+            for (int j = 0; j < BN; j++) C[i*N + jb + j] += a * Bp[k*BN + j];
+          }
+        }
+      } else {
+        for (int i = r0; i < r1; i++) {
+          for (int k = 0; k < k_len; k++) {
+            float a = A[i*N + kb + k];
+            for (int j = 0; j < j_len; j++) C[i*N + jb + j] += a * Bp[k*BN + j];
+          }
+        }
+      }
+    }
+  }
+#else
+  for (int i = r0; i < r1; i++) {
+    for (int k = 0; k < N; k++) {
+      float a = A[i*N + k];
+      for (int j = 0; j < N; j++) {
+        C[i*N + j] += a * B[k*N + j];
+      }
+    }
+  }
+#endif
+}
+`;
+
+Inherit
+  - parent_clone:Clone := Clone
+
+Public
+
+  - new:Self <- clone
+
+  - compute (r0, r1, n:Int) a a_ptr:Pointer b b_ptr:Pointer c c_ptr:Pointer reply red:Gemm_reducer <-
+  ( `lgemm_slice((int)@r0, (int)@r1, (int)@n, (const float*)@a_ptr, (const float*)@b_ptr, (float*)@c_ptr)`
+    red.done
+  )

@@ -1,0 +1,68 @@
+Header
+  + name := Lgemm
+/*
+  lgemm - Hyper-fast parallel AVX2+FMA Matrix Multiplication in LisaacOmega (-cop).
+  Usage: lgemm [N]  (default N=1024)
+*/
+  - include := `
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+`;
+
+Insert
+  - parent_system_io:System_io := System_io
+
+Public
+
+  - main <-
+  ( + n, workers, slice, r0, r1:Int
+    + a_ptr, b_ptr, c_ptr:Pointer
+    + t_start:Real64
+    + red:Gemm_reducer
+    + w:Gemm_worker
+    + ws:Array Gemm_worker
+    n := 1024
+    if (Command_args.upper >= 1) then {
+      n := Command_args.at 1.to_int
+    }
+    `
+    size_t bytes = (size_t)@n * (size_t)@n * sizeof(float);
+    float *A = (float*)_aligned_malloc(bytes, 32);
+    float *B = (float*)_aligned_malloc(bytes, 32);
+    float *C = (float*)_aligned_malloc(bytes, 32);
+    for (int i = 0; i < @n * @n; i++) {
+      A[i] = (float)(i % 100) * 0.01f;
+      B[i] = (float)((i + 7) % 100) * 0.01f;
+    }
+    memset(C, 0, bytes);
+    `
+    a_ptr := `(void*)A`:(Pointer)
+    b_ptr := `(void*)B`:(Pointer)
+    c_ptr := `(void*)C`:(Pointer)
+    workers := 8
+    red := Gemm_reducer.new
+    slice := n / workers
+    // Pre-spawn 8 COP workers before starting timer
+    ws := Array Gemm_worker.create_with_capacity workers
+    from 0 to (workers - 1) do { k:Int
+      ws.add_last (Gemm_worker.new)
+    }
+    `
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    double ts = (double)now.QuadPart / (double)freq.QuadPart;
+    `
+    t_start := `ts`:(Real64)
+    red.init (workers, n) start t_start
+    from 0 to (workers - 1) do { k:Int
+      r0 := k * slice
+      if (k = workers - 1) then { r1 := n; } else { r1 := (k + 1) * slice; }
+      w := ws.at k
+      w.compute (r0, r1, n) a a_ptr b b_ptr c c_ptr reply red
+    }
+  )
